@@ -1,0 +1,34 @@
+# Configuration File for Student Certificate Blockchain System
+# Copy this file to config.properties and fill in your actual values
+# DO NOT commit config.properties to version control
+
+# Email Configuration (Gmail SMTP)
+email.smtp.host=smtp.gmail.com
+email.smtp.port=465
+email.smtp.username=your_email@gmail.com
+email.smtp.password=your_gmail_app_password_here
+email.from.address=your_email@gmail.com
+
+# Database Configuration
+db.host=localhost
+db.port=3306
+db.name=studentcertificate
+db.username=root
+db.password=your_mysql_password_here
+
+# Admin Email
+admin.email=admin@example.com
+
+# File Storage Paths
+storage.certificates.path=C:/certificates
+storage.images.path=C:/studentcertificate
+storage.download.path=C:/download/certificates
+
+# Blockchain Server Configuration
+blockchain.server.host=localhost
+blockchain.server.port=3000
+
+
+
+
+

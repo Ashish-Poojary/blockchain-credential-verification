@@ -1,0 +1,24 @@
+# Maven build (contains studentcertificateblockchain.jar after `mvn package`)
+/target/
+
+# IDE
+.idea/
+.vscode/
+*.iml
+.settings/
+.classpath
+.project
+
+# Compiled leftovers
+*.class
+
+# Local secrets (commit config.properties.example only)
+config.properties
+.env
+
+# OS / temp
+.DS_Store
+Thumbs.db
+*.tmp
+*.temp
+
