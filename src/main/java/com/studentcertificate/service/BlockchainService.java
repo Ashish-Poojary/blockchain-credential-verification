@@ -1,27 +1,31 @@
 package com.studentcertificate.service;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import com.studentcertificate.entity.Student;
 import com.studentcertificate.repository.StudentRepository;
 import jakarta.annotation.PostConstruct;
-import org.json.simple.JSONArray;
-import org.json.simple.JSONObject;
-import org.json.simple.parser.JSONParser;
-import org.json.simple.parser.ParseException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.io.FileReader;
-import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+/**
+ * Append-only SHA-256 hash-linked ledger persisted to JSON and verifiable against tampering.
+ */
 @Service
 public class BlockchainService {
 
@@ -31,13 +35,12 @@ public class BlockchainService {
     @Value("${blockchain.log.path:userlogs.json}")
     private String blockchainLogPath;
 
+    private final ObjectMapper objectMapper = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
     private final List<Block> blockchain = new ArrayList<>();
     private String previousHash = "0";
-    private static volatile BlockchainService instance;
 
     @PostConstruct
     public void init() {
-        instance = this;
         loadBlockchainFromJson();
     }
 
@@ -55,48 +58,47 @@ public class BlockchainService {
                 return;
             }
 
-            JSONParser parser = new JSONParser();
-            Object obj;
-            try (FileReader reader = new FileReader(logPath.toFile())) {
-                obj = parser.parse(reader);
-            }
-
-            if (!(obj instanceof JSONArray blockList)) {
+            List<Map<String, Object>> rawEntries = objectMapper.readValue(
+                    logPath.toFile(),
+                    new TypeReference<>() {}
+            );
+            if (rawEntries == null) {
                 return;
             }
 
-            for (Object blockObj : blockList) {
-                if (!(blockObj instanceof JSONObject blockDetails)) {
-                    continue;
-                }
-                Object nested = blockDetails.get("block");
-                if (!(nested instanceof JSONObject details)) {
+            for (Map<String, Object> entry : rawEntries) {
+                Object nested = entry.get("block");
+                if (!(nested instanceof Map<?, ?> details)) {
                     continue;
                 }
 
-                Block b = new Block();
-                b.setUsn((String) details.get("usn"));
-                b.setChash((String) details.get("chash"));
-                b.setPreviousHash((String) details.get("previoushash"));
-                b.setHash((String) details.get("hash"));
-                if (details.get("timestamp") instanceof Number timestamp) {
-                    b.setTimestamp(timestamp.longValue());
+                Block block = new Block();
+                block.setUsn(asString(details.get("usn")));
+                block.setChash(asString(details.get("chash")));
+                block.setPreviousHash(asString(details.get("previoushash")));
+                block.setHash(asString(details.get("hash")));
+                Object ts = details.get("timestamp");
+                if (ts instanceof Number number) {
+                    block.setTimestamp(number.longValue());
                 }
-                blockchain.add(b);
+                blockchain.add(block);
             }
 
-            compactToLatestPerUsn();
-            try {
-                writelogs();
-            } catch (IOException e) {
-                System.err.println("Error compacting blockchain logs: " + e.getMessage());
+            if (!blockchain.isEmpty()) {
+                previousHash = safe(blockchain.get(blockchain.size() - 1).getHash());
+                if (previousHash.isEmpty()) {
+                    previousHash = "0";
+                }
             }
-        } catch (IOException | ParseException | ClassCastException e) {
+        } catch (IOException | ClassCastException e) {
             blockchain.clear();
             previousHash = "0";
         }
     }
 
+    /**
+     * Appends a new block to the ledger without modifying or recomputing earlier blocks.
+     */
     public synchronized String addBlock(String usn, String certificateHash) {
         if (usn == null || usn.isBlank() || certificateHash == null || certificateHash.isBlank()) {
             throw new IllegalArgumentException("USN and hash are required");
@@ -104,35 +106,87 @@ public class BlockchainService {
         String normalizedUsn = usn.trim();
         String normalizedHash = certificateHash.trim().toLowerCase();
 
-        Block existing = findBlockByUsn(normalizedUsn);
-        if (existing != null && normalizedHash.equalsIgnoreCase(safe(existing.getChash()))) {
+        Block latestForUsn = findBlockByUsn(normalizedUsn);
+        if (latestForUsn != null && normalizedHash.equalsIgnoreCase(safe(latestForUsn.getChash()))) {
             updateStudentHash(normalizedUsn, normalizedHash);
-            return existing.getHash();
+            return latestForUsn.getHash();
         }
 
-        blockchain.removeIf(block -> normalizedUsn.equalsIgnoreCase(safe(block.getUsn())));
+        String parentHash = blockchain.isEmpty() ? "0" : blockchain.get(blockchain.size() - 1).getHash();
 
-        Block b = new Block();
-        b.setUsn(normalizedUsn);
-        b.setChash(normalizedHash);
-        b.setPreviousHash(previousHash);
-        b.setTimestamp(System.currentTimeMillis());
-        b.setHash(calculateHash(b));
-        blockchain.add(b);
-        previousHash = b.getHash();
+        Block block = new Block();
+        block.setUsn(normalizedUsn);
+        block.setChash(normalizedHash);
+        block.setPreviousHash(parentHash);
+        block.setTimestamp(System.currentTimeMillis());
+        block.setHash(calculateHash(block));
+
+        blockchain.add(block);
+        previousHash = block.getHash();
 
         try {
-            compactToLatestPerUsn();
             writelogs();
         } catch (IOException e) {
-            System.err.println("Error writing blockchain logs: " + e.getMessage());
+            throw new IllegalStateException("Failed to persist blockchain log: " + e.getMessage(), e);
         }
 
         updateStudentHash(normalizedUsn, normalizedHash);
-        return b.getHash();
+        return block.getHash();
+    }
+
+    public synchronized boolean isChainValid() {
+        return validateChain().valid();
+    }
+
+    public synchronized ChainValidationResult verifyChainFromDisk() {
+        loadBlockchainFromJson();
+        return validateChain();
+    }
+
+    public synchronized ChainValidationResult validateChain() {
+        if (blockchain.isEmpty()) {
+            return new ChainValidationResult(true, 0, null, null, "Blockchain is empty (0 blocks).");
+        }
+
+        for (int i = 0; i < blockchain.size(); i++) {
+            Block current = blockchain.get(i);
+            String expectedPreviousHash = (i == 0) ? "0" : safe(blockchain.get(i - 1).getHash());
+
+            if (!expectedPreviousHash.equals(safe(current.getPreviousHash()))) {
+                return new ChainValidationResult(
+                        false,
+                        blockchain.size(),
+                        i + 1,
+                        current.getUsn(),
+                        "Block #" + (i + 1) + " previous hash mismatch (chain link broken)."
+                );
+            }
+
+            String expectedHash = calculateHash(current);
+            if (!expectedHash.equals(safe(current.getHash()))) {
+                return new ChainValidationResult(
+                        false,
+                        blockchain.size(),
+                        i + 1,
+                        current.getUsn(),
+                        "Block #" + (i + 1) + " hash mismatch (record data tampered)."
+                );
+            }
+        }
+
+        return new ChainValidationResult(
+                true,
+                blockchain.size(),
+                null,
+                null,
+                "All " + blockchain.size() + " blocks are cryptographically linked and intact."
+        );
     }
 
     private void updateStudentHash(String usn, String certificateHash) {
+        if (studentRepository == null) {
+            return;
+        }
         Student student = studentRepository.findByUsn(usn);
         if (student != null) {
             student.setGeneratedHash(certificateHash);
@@ -140,80 +194,48 @@ public class BlockchainService {
         }
     }
 
-    private void compactToLatestPerUsn() {
-        Map<String, Block> unique = new LinkedHashMap<>();
-        for (Block block : blockchain) {
-            String key = safe(block.getUsn()).toLowerCase();
-            if (key.isBlank()) {
-                continue;
-            }
-            Block previous = unique.get(key);
-            if (previous == null || block.getTimestamp() >= previous.getTimestamp()) {
-                unique.put(key, block);
-            }
-        }
-
-        blockchain.clear();
-        previousHash = "0";
-        for (Block block : unique.values()) {
-            block.setPreviousHash(previousHash);
-            if (block.getTimestamp() <= 0) {
-                block.setTimestamp(System.currentTimeMillis());
-            }
-            block.setHash(calculateHash(block));
-            blockchain.add(block);
-            previousHash = block.getHash();
-        }
-    }
-
-    private static String safe(String value) {
-        return value == null ? "" : value.trim();
-    }
-
-    private String calculateHash(Block b) {
+    String calculateHash(Block block) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] bytes = digest.digest(
-                    (b.getPreviousHash() + b.getUsn() + b.getChash() + Long.toString(b.getTimestamp())).getBytes()
-            );
-            StringBuilder sb = new StringBuilder();
-            for (byte bVal : bytes) {
-                sb.append(String.format("%02x", bVal));
+            String payload = safe(block.getPreviousHash())
+                    + "|" + safe(block.getUsn())
+                    + "|" + safe(block.getChash())
+                    + "|" + block.getTimestamp();
+            byte[] bytes = digest.digest(payload.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(bytes.length * 2);
+            for (byte value : bytes) {
+                sb.append(String.format("%02x", value));
             }
             return sb.toString();
-        } catch (Exception e) {
-            throw new RuntimeException("Error calculating hash: " + e.getMessage());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
         }
     }
 
-    public void writelogs() throws IOException {
-        JSONArray blockList = new JSONArray();
-        for (Block b : blockchain) {
-            JSONObject blockDetails = new JSONObject();
-            blockDetails.put("usn", b.getUsn());
-            blockDetails.put("chash", b.getChash());
-            blockDetails.put("previoushash", b.getPreviousHash());
-            blockDetails.put("hash", b.getHash());
-            if (b.getTimestamp() != 0) {
-                blockDetails.put("timestamp", b.getTimestamp());
-            }
-            JSONObject blockObject = new JSONObject();
-            blockObject.put("block", blockDetails);
-            blockList.add(blockObject);
+    public synchronized void writelogs() throws IOException {
+        List<Map<String, Object>> blockList = new ArrayList<>(blockchain.size());
+        for (Block block : blockchain) {
+            Map<String, Object> details = new LinkedHashMap<>();
+            details.put("usn", block.getUsn());
+            details.put("chash", block.getChash());
+            details.put("previoushash", block.getPreviousHash());
+            details.put("hash", block.getHash());
+            details.put("timestamp", block.getTimestamp());
+
+            Map<String, Object> wrapper = new LinkedHashMap<>();
+            wrapper.put("block", details);
+            blockList.add(wrapper);
         }
 
-        try (FileWriter file = new FileWriter(blockchainLogPath)) {
-            file.write(blockList.toJSONString());
-            file.flush();
+        Path logPath = Path.of(blockchainLogPath != null ? blockchainLogPath : "userlogs.json");
+        if (logPath.getParent() != null) {
+            Files.createDirectories(logPath.getParent());
         }
+        objectMapper.writeValue(logPath.toFile(), blockList);
     }
 
-    public int getBlockchainSize() {
+    public synchronized int getBlockchainSize() {
         return blockchain.size();
-    }
-
-    public static BlockchainService getInstance() {
-        return instance;
     }
 
     public synchronized void reset() {
@@ -246,16 +268,33 @@ public class BlockchainService {
 
     public static String formatTimestamp(long timestamp) {
         if (timestamp <= 0) {
-            return "Timestamp not available (pre-timestamp feature)";
+            return "Timestamp not available";
         }
-        return new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date(timestamp));
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date(timestamp));
     }
 
-    public Block getLastBlock() {
+    public synchronized Block getLastBlock() {
         if (blockchain.isEmpty()) {
             return null;
         }
         return blockchain.get(blockchain.size() - 1);
+    }
+
+    private static String safe(String value) {
+        return value == null ? "" : value.trim();
+    }
+
+    private static String asString(Object value) {
+        return value == null ? null : value.toString();
+    }
+
+    public record ChainValidationResult(
+            boolean valid,
+            int blockCount,
+            Integer invalidBlockIndex,
+            String invalidUsn,
+            String message
+    ) {
     }
 
     public static class Block {

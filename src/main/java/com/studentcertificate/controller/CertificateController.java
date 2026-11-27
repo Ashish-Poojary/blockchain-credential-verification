@@ -1,17 +1,27 @@
 package com.studentcertificate.controller;
 
+import com.studentcertificate.dto.StudentDto;
 import com.studentcertificate.entity.Student;
 import com.studentcertificate.repository.StudentRepository;
 import com.studentcertificate.service.BlockchainService;
 import com.studentcertificate.service.HashService;
 import com.studentcertificate.service.StorageService;
+import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.File;
@@ -37,7 +47,9 @@ public class CertificateController {
     @Autowired
     private StorageService storageService;
 
-    // Register student endpoint
+    @Autowired
+    private PasswordEncoder passwordEncoder;
+
     @PostMapping("/register")
     public ResponseEntity<?> registerStudent(@RequestParam("usn") String usn,
                                              @RequestParam("name") String name,
@@ -45,28 +57,23 @@ public class CertificateController {
                                              @RequestParam("password") String password,
                                              @RequestParam("file") MultipartFile file) {
         try {
-            // Check if USN already exists
             if (studentRepository.existsByUsn(usn)) {
                 return ResponseEntity.badRequest()
                         .body("USN already registered: " + usn);
             }
 
-            // Save PDF and calculate hash
             String certificateHash = hashService.pdfToJpg(file, usn);
 
-            // Create student record
             Student student = new Student();
             student.setUsn(usn);
             student.setName(name);
             student.setBranch(branch);
-            student.setPassword(password);
+            student.setPassword(passwordEncoder.encode(password));
             student.setRegisteredFilePath(storageService.getCertificatePdfPath(usn));
             student.setGeneratedHash(certificateHash);
             student.setRegistrationDate(new Date());
 
             studentRepository.save(student);
-
-            // Add block to blockchain
             blockchainService.addBlock(usn, certificateHash);
 
             Map<String, String> response = new HashMap<>();
@@ -81,7 +88,6 @@ public class CertificateController {
         }
     }
 
-    // Save hash endpoint
     @PostMapping("/savehash")
     public ResponseEntity<?> saveHash(@RequestParam("usn") String usn,
                                      @RequestParam("hash") String certificateHash) {
@@ -94,7 +100,6 @@ public class CertificateController {
         }
     }
 
-    // Validate hash endpoint
     @PostMapping("/validatehash")
     public ResponseEntity<?> validateHash(@RequestParam("usn") String usn,
                                          @RequestParam("hash") String certificateHash) {
@@ -105,9 +110,7 @@ public class CertificateController {
                         .body("Student not found: " + usn);
             }
 
-            // For demo: compare with student's hash
-            // In production, would compare with actual file hash
-            if (student.getGeneratedHash() != null && student.getGeneratedHash().equals(certificateHash)) {
+            if (student.getGeneratedHash() != null && student.getGeneratedHash().equalsIgnoreCase(certificateHash.trim())) {
                 Map<String, String> response = new HashMap<>();
                 response.put("status", "HASHVALIDATED");
                 response.put("usn", usn);
@@ -126,30 +129,53 @@ public class CertificateController {
         }
     }
 
-    // Get student by USN
     @GetMapping("/student/{usn}")
-    public ResponseEntity<?> getStudentByUsn(@PathVariable String usn) {
+    public ResponseEntity<?> getStudentByUsn(@PathVariable String usn, Authentication authentication) {
+        if (!canAccessStudentRecord(authentication, usn)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body("Access denied");
+        }
         Student student = studentRepository.findByUsn(usn);
         if (student == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .body("Student not found: " + usn);
         }
-        return ResponseEntity.ok(student);
+        return ResponseEntity.ok(StudentDto.from(student));
+    }
+
+    @GetMapping("/blockchain/verify")
+    public ResponseEntity<BlockchainService.ChainValidationResult> verifyBlockchain() {
+        return ResponseEntity.ok(blockchainService.verifyChainFromDisk());
     }
 
     @GetMapping("/photo/{usn}")
-    public ResponseEntity<FileSystemResource> studentPhoto(@PathVariable String usn) throws IOException {
+    public ResponseEntity<FileSystemResource> studentPhoto(@PathVariable String usn, Authentication authentication) throws IOException {
+        if (!canAccessStudentRecord(authentication, usn)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         return serveStoredFile(storageService.resolveReadableFile(usn, false), usn + ".jpg");
     }
 
     @GetMapping("/preview/{usn}")
-    public ResponseEntity<FileSystemResource> certificatePreview(@PathVariable String usn) throws IOException {
+    public ResponseEntity<FileSystemResource> certificatePreview(
+            @PathVariable String usn,
+            Authentication authentication,
+            HttpSession session) throws IOException {
+        HttpStatus denied = checkCertificateAccess(authentication, session, usn);
+        if (denied != null) {
+            return ResponseEntity.status(denied).build();
+        }
         return serveStoredFile(storageService.resolveReadableFile(usn, true), usn + ".jpg");
     }
 
-    // Download certificate file
     @GetMapping("/certificate/{usn}")
-    public ResponseEntity<FileSystemResource> downloadCertificate(@PathVariable String usn) throws IOException {
+    public ResponseEntity<FileSystemResource> downloadCertificate(
+            @PathVariable String usn,
+            Authentication authentication,
+            HttpSession session) throws IOException {
+        HttpStatus denied = checkCertificateAccess(authentication, session, usn);
+        if (denied != null) {
+            return ResponseEntity.status(denied).build();
+        }
         String filePath = storageService.getCertificatePdfPath(usn);
         File file = new File(filePath);
         if (!file.exists()) {
@@ -165,6 +191,51 @@ public class CertificateController {
                 .header(HttpHeaders.CONTENT_DISPOSITION,
                         "attachment; filename=\"" + usn + ".pdf\"")
                 .body(resource);
+    }
+
+    private boolean canAccessStudentRecord(Authentication authentication, String targetUsn) {
+        if (!isAuthenticated(authentication)) {
+            return false;
+        }
+        if (hasRole(authentication, "ROLE_ADMIN")) {
+            return true;
+        }
+        return hasRole(authentication, "ROLE_STUDENT")
+                && targetUsn != null
+                && targetUsn.trim().equalsIgnoreCase(authentication.getName());
+    }
+
+    private HttpStatus checkCertificateAccess(Authentication authentication, HttpSession session, String targetUsn) {
+        if (isAuthenticated(authentication)) {
+            if (hasRole(authentication, "ROLE_ADMIN")) {
+                return null;
+            }
+            if (hasRole(authentication, "ROLE_STUDENT")
+                    && targetUsn != null
+                    && targetUsn.trim().equalsIgnoreCase(authentication.getName())) {
+                return null;
+            }
+            return HttpStatus.FORBIDDEN;
+        }
+
+        if (session != null) {
+            Object verifiedGuestUsn = session.getAttribute("verifiedGuestUsn");
+            if (verifiedGuestUsn != null && verifiedGuestUsn.toString().equalsIgnoreCase(targetUsn.trim())) {
+                return null;
+            }
+        }
+        return HttpStatus.UNAUTHORIZED;
+    }
+
+    private static boolean isAuthenticated(Authentication authentication) {
+        return authentication != null
+                && authentication.isAuthenticated()
+                && !(authentication instanceof AnonymousAuthenticationToken);
+    }
+
+    private static boolean hasRole(Authentication authentication, String role) {
+        return authentication.getAuthorities().stream()
+                .anyMatch(authority -> role.equals(authority.getAuthority()));
     }
 
     private ResponseEntity<FileSystemResource> serveStoredFile(java.nio.file.Path path, String filename) throws IOException {

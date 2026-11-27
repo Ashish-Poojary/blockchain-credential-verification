@@ -2,21 +2,23 @@ package com.studentcertificate.controller;
 
 import com.studentcertificate.entity.Student;
 import com.studentcertificate.repository.StudentRepository;
+import com.studentcertificate.security.CertificateModificationDetector;
+import com.studentcertificate.security.CertificateModificationDetector.ModificationAnalysisResult;
 import com.studentcertificate.service.BlockchainService;
 import com.studentcertificate.service.HashService;
 import com.studentcertificate.service.MailService;
 import com.studentcertificate.service.StorageService;
-import security.CertificateModificationDetector;
-import security.CertificateModificationDetector.ModificationAnalysisResult;
-import utils.ConfigReader;
+import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.multipart.MultipartFile;
 
-import jakarta.servlet.http.HttpSession;
 import java.io.IOException;
 import java.security.SecureRandom;
 import java.util.Date;
@@ -39,12 +41,18 @@ public class LegacyJspController {
     @Autowired
     private MailService mailService;
 
+    @Autowired
+    private PasswordEncoder passwordEncoder;
+
+    @Value("${admin.email:${email.from.address:${spring.mail.username:}}}")
+    private String adminEmail;
+
     @GetMapping("/resetdata")
     public String resetData() {
         blockchainService.reset();
         studentRepository.deleteAll();
         storageService.deleteAllStoredFiles();
-        return "redirect:viewhash.jsp?msg=RESET";
+        return "redirect:/viewhash.jsp?msg=RESET";
     }
 
     @PostMapping("/registerstudent")
@@ -68,15 +76,15 @@ public class LegacyJspController {
 
             if (trimmedUsn.isBlank() || studentRepository.existsByUsn(trimmedUsn)) {
                 session.setAttribute("formUsn", "");
-                return "redirect:registerstudent.jsp?msg=EXIST_USN";
+                return "redirect:/registerstudent.jsp?msg=EXIST_USN";
             }
             if (!trimmedMobile.isBlank() && studentRepository.existsByMobile(trimmedMobile)) {
                 session.setAttribute("formMobile", "");
-                return "redirect:registerstudent.jsp?msg=EXIST_MOBILE";
+                return "redirect:/registerstudent.jsp?msg=EXIST_MOBILE";
             }
             if (!trimmedEmail.isBlank() && studentRepository.existsByEmailIdIgnoreCase(trimmedEmail)) {
                 session.setAttribute("formEmail", "");
-                return "redirect:registerstudent.jsp?msg=EXIST_EMAIL";
+                return "redirect:/registerstudent.jsp?msg=EXIST_EMAIL";
             }
 
             String photoPath;
@@ -85,14 +93,14 @@ public class LegacyJspController {
             } else {
                 photoPath = storageService.saveStudentPhoto(photo, trimmedUsn);
             }
-            String loginPassword = generateRandomPassword();
+            String rawPassword = generateRandomPassword();
 
             Student student = new Student();
             student.setUsn(trimmedUsn);
             student.setName(trimmedName);
             student.setMobile(trimmedMobile);
             student.setEmailId(trimmedEmail);
-            student.setPassword(loginPassword);
+            student.setPassword(passwordEncoder.encode(rawPassword));
             student.setRegisteredFilePath(photoPath);
             student.setRegistrationDate(new Date());
             studentRepository.save(student);
@@ -105,15 +113,15 @@ public class LegacyJspController {
             session.removeAttribute("formEmail");
 
             try {
-                mailService.sendStudentCredentials(trimmedEmail, trimmedName, trimmedUsn, loginPassword);
+                mailService.sendStudentCredentials(trimmedEmail, trimmedName, trimmedUsn, rawPassword);
             } catch (Exception e) {
                 System.err.println("Failed to send student credentials email: " + e.getMessage());
-                return "redirect:registerstudent.jsp?msg=MAILFAIL";
+                return "redirect:/registerstudent.jsp?msg=MAILFAIL";
             }
 
-            return "redirect:registerstudent.jsp?msg=SUCCESS";
+            return "redirect:/registerstudent.jsp?msg=SUCCESS";
         } catch (IOException | IllegalArgumentException e) {
-            return "redirect:registerstudent.jsp?msg=ERROR";
+            return "redirect:/registerstudent.jsp?msg=ERROR";
         }
     }
 
@@ -125,7 +133,7 @@ public class LegacyJspController {
             String studentUsn = usn == null ? "" : usn.trim();
             Student student = studentRepository.findByUsn(studentUsn);
             if (student == null) {
-                return "redirect:uploadcertificate.jsp?msg=NOTFOUND";
+                return "redirect:/uploadcertificate.jsp?msg=NOTFOUND";
             }
 
             String certificateHash = hashService.pdfToJpg(certificate, studentUsn);
@@ -136,9 +144,9 @@ public class LegacyJspController {
             session.setAttribute("hash", certificateHash);
             session.setAttribute("fpath", storageService.getCertificatePreviewPath(studentUsn));
 
-            return "redirect:uploadsuccess.jsp?msg=SUCCESS";
+            return "redirect:/uploadsuccess.jsp?msg=SUCCESS";
         } catch (IOException e) {
-            return "redirect:uploadcertificate.jsp?msg=ERROR";
+            return "redirect:/uploadcertificate.jsp?msg=ERROR";
         }
     }
 
@@ -150,25 +158,27 @@ public class LegacyJspController {
         String resolvedHash = hash != null && !hash.isBlank() ? hash.trim() : (String) session.getAttribute("hash");
 
         if (resolvedUsn == null || resolvedHash == null) {
-            return "redirect:uploadsuccess.jsp?msg=ERROR";
+            return "redirect:/uploadsuccess.jsp?msg=ERROR";
         }
 
         try {
             blockchainService.addBlock(resolvedUsn, resolvedHash);
             session.setAttribute("usn", resolvedUsn);
             session.setAttribute("hash", resolvedHash);
-            return "redirect:viewhash.jsp?msg=HASHSAVESUCCESS";
+            return "redirect:/viewhash.jsp?msg=HASHSAVESUCCESS";
         } catch (Exception e) {
             System.err.println("Failed to save hash: " + e.getMessage());
-            return "redirect:uploadsuccess.jsp?msg=ERROR";
+            return "redirect:/uploadsuccess.jsp?msg=ERROR";
         }
     }
 
     @PostMapping("/enhancedvalidatehash")
-    public String enhancedValidateHash(@RequestParam("usn") String usn,
+    public String enhancedValidateHash(@RequestParam(value = "usn", required = false) String usn,
                                        @RequestParam("hash") String hash,
+                                       Authentication authentication,
                                        HttpSession session) throws IOException {
-        return validateHash(usn, hash, session, false);
+        String authenticatedUsn = authentication != null ? authentication.getName() : usn;
+        return validateHash(authenticatedUsn, hash, session, false);
     }
 
     @PostMapping("/guestvalidatehash")
@@ -180,15 +190,17 @@ public class LegacyJspController {
 
     @PostMapping("/sendIssueMail")
     public String sendIssueMail(@RequestParam("email") String email,
-                                @RequestParam("usn") String usn,
+                                @RequestParam(value = "usn", required = false) String usn,
                                 @RequestParam("subject") String subject,
-                                @RequestParam("message") String message) {
+                                @RequestParam("message") String message,
+                                Authentication authentication) {
+        String studentUsn = authentication != null ? authentication.getName() : usn;
         try {
-            mailService.sendIssueReport(email, ConfigReader.getAdminEmail(), subject, message, usn);
-            return "redirect:downloadcertificate.jsp?msg=ISSUESENT";
+            mailService.sendIssueReport(email, adminEmail, subject, message, studentUsn);
+            return "redirect:/downloadcertificate.jsp?msg=ISSUESENT";
         } catch (Exception e) {
             System.err.println("Failed to send issue email: " + e.getMessage());
-            return "redirect:downloadcertificate.jsp?msg=MAILFAIL";
+            return "redirect:/downloadcertificate.jsp?msg=MAILFAIL";
         }
     }
 
@@ -201,20 +213,30 @@ public class LegacyJspController {
         Student student = studentRepository.findByUsn(studentUsn);
         if (student == null) {
             session.removeAttribute("modificationAnalysis");
+            session.removeAttribute("verifiedGuestUsn");
             return guestView
-                    ? "redirect:guestresults.jsp?status=notfound&usn=" + studentUsn
-                    : "redirect:downloadcertificate.jsp?msg=NOTFOUND";
+                    ? "redirect:/guestresults.jsp?status=notfound&usn=" + studentUsn
+                    : "redirect:/downloadcertificate.jsp?msg=NOTFOUND";
         }
+
+        BlockchainService.Block block = blockchainService.findBlockByUsn(studentUsn);
+        session.setAttribute("uploadTime", block != null
+                ? BlockchainService.formatTimestamp(block.getTimestamp())
+                : "Not recorded in blockchain");
 
         String storedHash = student.getGeneratedHash();
         session.setAttribute("storedHash", storedHash);
         if (storedHash != null && storedHash.trim().equalsIgnoreCase(submittedHash)) {
             session.removeAttribute("modificationAnalysis");
+            if (guestView) {
+                session.setAttribute("verifiedGuestUsn", studentUsn);
+            }
             return guestView
-                    ? "redirect:guestresults.jsp?status=authentic&usn=" + studentUsn
-                    : "redirect:downloadcertificate.jsp?msg=HASHVALIDATED";
+                    ? "redirect:/guestresults.jsp?status=authentic&usn=" + studentUsn
+                    : "redirect:/downloadcertificate.jsp?msg=HASHVALIDATED";
         }
 
+        session.removeAttribute("verifiedGuestUsn");
         ModificationAnalysisResult analysis = CertificateModificationDetector.analyze(
                 studentUsn,
                 storageService.getCertificatePdfPath(studentUsn),
@@ -225,8 +247,8 @@ public class LegacyJspController {
         session.setAttribute("modificationAnalysis", analysis);
 
         return guestView
-                ? "redirect:guestresults.jsp?status=tampered&usn=" + studentUsn
-                : "redirect:modificationdetails.jsp";
+                ? "redirect:/guestresults.jsp?status=tampered&usn=" + studentUsn
+                : "redirect:/modificationdetails.jsp";
     }
 
     private String generateRandomPassword() {

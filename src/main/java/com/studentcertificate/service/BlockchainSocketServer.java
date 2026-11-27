@@ -2,6 +2,7 @@ package com.studentcertificate.service;
 
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
@@ -17,6 +18,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 @Component
+@ConditionalOnProperty(name = "blockchain.socket.enabled", havingValue = "true", matchIfMissing = true)
 public class BlockchainSocketServer {
 
     private final BlockchainService blockchainService;

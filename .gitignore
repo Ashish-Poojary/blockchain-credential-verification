@@ -1,4 +1,4 @@
-# Maven build (contains studentcertificateblockchain.jar after `mvn package`)
+# Maven build
 /target/
 
 # IDE
@@ -12,13 +12,21 @@
 # Compiled leftovers
 *.class
 
-# Local secrets (commit config.properties.example only)
+# Local secrets and config (commit config.properties.example only)
 config.properties
 .env
+.env.*
+!.env.example
+
+# Local databases, logs, and storage folders
+*.mv.db
+*.trace.db
+*.log
+certificates/
+downloads/
 
 # OS / temp
 .DS_Store
 Thumbs.db
 *.tmp
 *.temp
-

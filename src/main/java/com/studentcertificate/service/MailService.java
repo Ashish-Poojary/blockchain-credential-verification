@@ -49,6 +49,14 @@ public class MailService {
         send(destination, subject, body);
     }
 
+    public void sendVerifierMismatchEmail(String studentEmail, String studentUsn, String verifierMessage) {
+        String body = "Hello,\n\n"
+                + "A verifier reported a certificate mismatch for USN: " + studentUsn + "\n\n"
+                + "Message:\n" + verifierMessage + "\n\n"
+                + "Please log in to the student portal to check your certificate.";
+        send(studentEmail, "Certificate Mismatch Notification - " + studentUsn, body);
+    }
+
     private void send(String toAddress, String subject, String body) {
         if (toAddress == null || toAddress.isBlank()) {
             throw new IllegalStateException("Email destination is empty");
